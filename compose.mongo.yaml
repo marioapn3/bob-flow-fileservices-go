@@ -1,0 +1,64 @@
+x-mongo-env: &mongo-env
+  DATABASE_DRIVER: mongodb
+  DATABASE_URL: mongodb://mongo:27017/?replicaSet=rs0
+  MONGODB_DATABASE: blob_flow
+
+services:
+  postgres:
+    profiles: [postgres-only]
+
+  mongo:
+    image: mongo:8.0@sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    ports: ["127.0.0.1:27029:27017"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.hello().isWritablePrimary ? 0 : 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mongo-init:
+    image: mongo:8.0@sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01
+    depends_on:
+      mongo:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $(seq 1 30); do
+          if mongosh --host mongo --quiet --eval 'try { rs.status() } catch (e) { if (e.code !== 94) throw e; rs.initiate({_id: "rs0", members: [{_id: 0, host: "mongo:27017"}]}); }'; then
+            exit 0
+          fi
+          sleep 1
+        done
+        exit 1
+
+  migrate:
+    build:
+      target: maintenance
+    depends_on: !override
+      mongo-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+    command: ["migrate-db"]
+    environment: !override
+      <<: *mongo-env
+
+  api:
+    environment: *mongo-env
+
+  image-worker:
+    environment: *mongo-env
+
+  video-worker:
+    environment: *mongo-env
+
+  maintenance:
+    environment: *mongo-env
+
+volumes:
+  mongo-data:
+

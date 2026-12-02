@@ -1,0 +1,381 @@
+openapi: 3.1.0
+info:
+  title: Blob Flow
+  version: '1.0'
+security:
+  - userBearer: []
+paths:
+  /health/live:
+    get:
+      security: []
+      responses:
+        '200': { description: Process accepts HTTP requests }
+  /health/ready:
+    get:
+      security: []
+      responses:
+        '200': { description: Database schema is ready }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/files/uploads:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InitRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/UploadSession' }
+        '201': { $ref: '#/components/responses/UploadSession' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/{id}:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    get:
+      responses:
+        '200':
+          description: Authorized file metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Metadata' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Deletion accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusLink' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/batch:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Authorized files in input order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [files]
+                properties:
+                  files: { type: array, items: { $ref: '#/components/schemas/Metadata' } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/{id}/parts:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/SessionID'
+                - type: object
+                  required: [parts]
+                  properties:
+                    parts:
+                      type: array
+                      minItems: 1
+                      maxItems: 16
+                      items: { $ref: '#/components/schemas/PartDigest' }
+      responses:
+        '200':
+          description: Signed PUT grants by part number
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/UploadGrant'
+                        - type: object
+                          required: [partNumber]
+                          properties:
+                            partNumber: { type: integer }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/{id}/complete:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/SessionID'
+                - type: object
+                  properties:
+                    parts:
+                      type: array
+                      maxItems: 32
+                      description: Required for multipart, in ascending part-number order
+                      items:
+                        allOf:
+                          - $ref: '#/components/schemas/PartDigest'
+                          - type: object
+                            required: [etag]
+                            properties:
+                              etag: { type: string, description: Quoted S3 ETag returned by the PUT }
+      responses:
+        '200': { $ref: '#/components/responses/MutationStatus' }
+        '202': { $ref: '#/components/responses/MutationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/{id}/abort:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionID' }
+      responses:
+        '200': { $ref: '#/components/responses/MutationStatus' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/files/{id}/access:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VariantChoice' }
+      responses:
+        '200': { $ref: '#/components/responses/DeliveryGrant' }
+        default: { $ref: '#/components/responses/Error' }
+  /internal/v1/files/{id}/bindings:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      security: [{serviceBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ownerId, resourceType, resourceId]
+              properties:
+                ownerId: { type: string }
+                resourceType: { enum: [chat_message, profile] }
+                resourceId: { type: string }
+      responses:
+        '200':
+          description: Binding identity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bindingId]
+                properties:
+                  bindingId: { type: string, format: uuid }
+        default: { $ref: '#/components/responses/Error' }
+  /internal/v1/files/{id}/bindings/{bindingId}:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+      - name: bindingId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      security: [{serviceBearer: []}]
+      responses:
+        '204': { description: Binding released }
+        default: { $ref: '#/components/responses/Error' }
+  /internal/v1/files/{id}/access:
+    parameters:
+      - $ref: '#/components/parameters/FileID'
+    post:
+      security: [{serviceBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/VariantChoice'
+                - type: object
+                  required: [bindingId, viewerId]
+                  properties:
+                    bindingId: { type: string, format: uuid }
+                    viewerId: { type: string }
+      responses:
+        '200': { $ref: '#/components/responses/DeliveryGrant' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    userBearer: { type: http, scheme: bearer, bearerFormat: JWT }
+    serviceBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 token from the separate internal issuer with audience blob-flow-internal
+  parameters:
+    FileID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+  responses:
+    Error:
+      description: Request rejected or dependency unavailable
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message, requestId]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              requestId: { type: string }
+    UploadSession:
+      description: New or existing upload session
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/SessionID'
+              - type: object
+                required: [fileId, status, expiresAt]
+                properties:
+                  fileId: { type: string, format: uuid }
+                  status: { type: string }
+                  expiresAt: { type: string, format: date-time }
+                  upload:
+                    oneOf:
+                      - allOf:
+                          - $ref: '#/components/schemas/UploadGrant'
+                          - type: object
+                            required: [mode]
+                            properties:
+                              mode: { const: single }
+                      - type: object
+                        required: [mode, partSizeBytes, partCount]
+                        properties:
+                          mode: { const: multipart }
+                          partSizeBytes: { type: integer }
+                          partCount: { type: integer }
+    MutationStatus:
+      description: Accepted upload state
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/StatusLink'
+              - type: object
+                required: [status]
+                properties:
+                  status: { enum: [UPLOADED, EXPIRED] }
+    DeliveryGrant:
+      description: URL for the selected derivative
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [url]
+            properties:
+              url: { type: string, format: uri }
+              expiresInSeconds: { type: integer }
+  schemas:
+    InitRequest:
+      type: object
+      required: [filename, contentType, sizeBytes, purpose, checksum]
+      properties:
+        filename: { type: string, maxLength: 255 }
+        contentType: { enum: [image/jpeg, image/png, image/webp, video/mp4, video/quicktime] }
+        sizeBytes: { type: integer, minimum: 1, maximum: 262144000 }
+        purpose: { enum: [chat_attachment, avatar] }
+        checksum:
+          type: object
+          required: [algorithm, value]
+          properties:
+            algorithm: { const: SHA256 }
+            value: { type: string, contentEncoding: base64 }
+    SessionID:
+      type: object
+      required: [sessionId]
+      properties:
+        sessionId: { type: string, format: uuid }
+    PartDigest:
+      type: object
+      required: [partNumber, checksum]
+      properties:
+        partNumber: { type: integer, minimum: 1, maximum: 32 }
+        checksum: { type: string, contentEncoding: base64 }
+    UploadGrant:
+      type: object
+      required: [method, url, headers, expiresInSeconds]
+      properties:
+        method: { const: PUT }
+        url: { type: string, format: uri }
+        headers: { type: object, additionalProperties: { type: string } }
+        expiresInSeconds: { type: integer, maximum: 300 }
+    StatusLink:
+      type: object
+      required: [fileId, statusUrl]
+      properties:
+        fileId: { type: string, format: uuid }
+        statusUrl: { type: string }
+    VariantChoice:
+      type: object
+      required: [variant]
+      properties:
+        variant: { enum: [thumb, display, poster, poster_large] }
+    Metadata:
+      type: object
+      required: [id, status, purpose, visibility, type, contentType, sizeBytes]
+      properties:
+        id: { type: string, format: uuid }
+        status: { enum: [PENDING_UPLOAD, UPLOADED, EXPIRED, PROCESSING, READY, REJECTED, FAILED, DELETING, DELETED] }
+        purpose: { type: string }
+        visibility: { enum: [private, public] }
+        type: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer }
+        width: { type: integer }
+        height: { type: integer }
+        durationMs: { type: integer }
+        variants:
+          type: array
+          items:
+            type: object
+            required: [name, width, height, contentType, sizeBytes]
+            properties:
+              name: { type: string }
+              width: { type: integer }
+              height: { type: integer }
+              contentType: { const: image/webp }
+              sizeBytes: { type: integer }
+

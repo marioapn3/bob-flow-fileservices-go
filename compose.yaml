@@ -1,0 +1,185 @@
+x-worker-env: &worker-env
+  RABBITMQ_URL: amqp://local-media:local-media@rabbitmq:5672/%2Fmedia
+  DATABASE_URL: postgres://blob_runtime:local-runtime@postgres:5432/blob_flow?sslmode=disable
+  S3_DELIVERY_BUCKET: blob-flow-delivery
+  S3_ENDPOINT: http://s3:4566
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+
+services:
+  redis:
+    image: redis:8.4-alpine@sha256:ff72f74e4f471df79ed920aa8bbc35efe72ff8a1f8acdc50aad5dbb9b14a4034
+    command: ["redis-server","--requirepass","local-redis","--maxmemory","64mb","--maxmemory-policy","noeviction"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=local-redis redis-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4.2.5-management-alpine@sha256:5554af48743bc2a5fc8735f345c918edd4bfde19863f4fbbc905d3b6dd2fe91f
+    environment:
+      RABBITMQ_DEFAULT_USER: local-media
+      RABBITMQ_DEFAULT_PASS: local-media
+      RABBITMQ_DEFAULT_VHOST: /media
+    ports: ["127.0.0.1:56729:5672"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 4s
+      timeout: 4s
+      retries: 20
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+
+  broker-setup:
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: maintenance
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: amqp://local-media:local-media@rabbitmq:5672/%2Fmedia
+    command: ["provision"]
+
+  maintenance:
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: maintenance
+    depends_on:
+      broker-setup:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *worker-env
+      S3_ORIGINAL_BUCKET: blob-flow-original
+    read_only: true
+
+  image-worker: &media-worker
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: image-worker
+    depends_on:
+      broker-setup:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+    environment: *worker-env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    cpus: 1.5
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+
+  video-worker:
+    <<: *media-worker
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: video-worker
+    mem_limit: 1g
+    tmpfs: ["/tmp:size=320m,mode=1777"]
+
+  s3:
+    image: localstack/localstack:4.14.0@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
+    environment:
+      SERVICES: s3
+      S3_SKIP_SIGNATURE_VALIDATION: "0"
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - ./deployments/compose/init-s3.sh:/etc/localstack/init/ready.d/01-bucket.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(awslocal s3api get-bucket-versioning --bucket blob-flow-delivery --query Status --output text)\" = Enabled"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  postgres:
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
+    environment:
+      POSTGRES_USER: blob_migration
+      POSTGRES_PASSWORD: local-migration
+      POSTGRES_DB: blob_flow
+    ports: ["127.0.0.1:54329:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deployments/compose/init.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "blob_migration", "-d", "blob_flow"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOOSE_DBSTRING: postgres://blob_migration:local-migration@postgres:5432/blob_flow?sslmode=disable
+    read_only: true
+
+  api:
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      target: api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://blob_runtime:local-runtime@postgres:5432/blob_flow?sslmode=disable
+      METRICS_ADDR: ":8081"
+      JWT_ISSUER: blob-flow-local
+      JWT_AUDIENCE: blob-flow
+      JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      SERVICE_JWT_KEY_FILE: /run/secrets/service_public_key
+      SERVICE_JWT_ISSUER: blob-flow-core-local
+      SERVICE_JWT_SUBJECT: nest-core
+      PUBLIC_AVATARS: "true"
+      S3_ORIGINAL_BUCKET: blob-flow-original
+      S3_ENDPOINT: http://s3:4566
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:4566
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      REDIS_URL: redis://:local-redis@redis:6379/0
+    secrets:
+      - jwt_public_key
+      - service_public_key
+    read_only: true
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+secrets:
+  jwt_public_key:
+    file: ./.local/jwt-public.pem
+  service_public_key:
+    file: ./.local/service-public.pem
+
+volumes:
+  postgres-data:
+  rabbit-data:

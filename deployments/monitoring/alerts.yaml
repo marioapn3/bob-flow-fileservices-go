@@ -1,0 +1,19 @@
+groups:
+  - name: blob-flow
+    rules:
+      - alert: BlobFlowOutboxLag
+        expr: blob_flow_oldest_due_seconds{queue="outbox"} > 60
+        for: 2m
+      - alert: BlobFlowMediaBacklog
+        expr: blob_flow_oldest_due_seconds{queue="media"} > 30
+        for: 2m
+      - alert: BlobFlowStaleLease
+        expr: blob_flow_oldest_due_seconds{queue="lease"} > 15
+        for: 2m
+      - alert: BlobFlowDeletionLag
+        expr: blob_flow_oldest_due_seconds{queue="deletion"} > 300
+        for: 5m
+      - alert: BlobFlowAPIUnavailable
+        expr: up{job="blob-flow"} == 0
+        for: 2m
+

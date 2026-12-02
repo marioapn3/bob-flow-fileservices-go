@@ -1,0 +1,6 @@
+services:
+  api:
+    image: ${BLOB_FLOW_API_IMAGE:?set an immutable release image}
+    build: !reset null
+    pull_policy: never
+
